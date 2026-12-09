@@ -1,0 +1,1458 @@
+/* =====================================================================
+   DPLMS - Digital Permit & License Management System
+   PostgreSQL backend  (requires PostgreSQL 12 or newer)
+
+   HOW TO RUN
+   1. In pgAdmin create an empty database:   CREATE DATABASE dplms;
+   2. Open a Query Tool CONNECTED TO dplms, paste this whole file, press F5.
+   3. The last query shows how many tables/views/functions/etc. were created.
+
+   The script is re-runnable: it drops and recreates the "dplms" schema.
+
+   STARTING DATA (everything else is empty until you enter it)
+     Reference data : roles, districts, permit categories, permit types and their required documents
+     Administrator  : admin@dplms.sl    (or username: admin)    Admin@123    (must change on first login)
+     Officer        : officer@dplms.sl  (or username: officer)  Officer@123  (must change on first login)
+     Applicants register themselves in the app.
+   ===================================================================== */
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;      -- password hashing (bcrypt) + random bytes
+
+DROP SCHEMA IF EXISTS dplms CASCADE;
+CREATE SCHEMA dplms;
+SET search_path TO dplms, public;
+
+-- every new connection to this database uses the dplms schema automatically
+DO $do$
+BEGIN
+    EXECUTE format('ALTER DATABASE %I SET search_path TO dplms, public', current_database());
+END
+$do$;
+
+
+/* =====================================================================
+   1. SEQUENCES (human-friendly reference numbers)
+   ===================================================================== */
+CREATE SEQUENCE seq_application_ref START 1;
+CREATE SEQUENCE seq_invoice_no      START 1;
+CREATE SEQUENCE seq_license_no      START 1;
+CREATE SEQUENCE seq_applicant_code  START 1;
+CREATE SEQUENCE seq_payment_ref     START 1;
+
+
+/* =====================================================================
+   2. TABLES  (16 tables, with primary keys, foreign keys, CHECK/UNIQUE constraints)
+   ===================================================================== */
+
+-- 2.1 Lookup tables ----------------------------------------------------
+CREATE TABLE roles (
+    role_id     SMALLINT    PRIMARY KEY,
+    role_name   VARCHAR(20) NOT NULL UNIQUE,
+    description VARCHAR(120)
+);
+
+CREATE TABLE districts (
+    district_id SMALLINT    GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name        VARCHAR(60) NOT NULL UNIQUE,
+    region      VARCHAR(30) NOT NULL
+);
+
+CREATE TABLE permit_categories (
+    category_id SMALLINT    GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name        VARCHAR(40) NOT NULL UNIQUE
+);
+
+-- 2.2 Users & applicants -----------------------------------------------
+CREATE TABLE users (
+    user_id              INT          GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    role_id              SMALLINT     NOT NULL REFERENCES roles(role_id),
+    username             VARCHAR(40),
+    email                VARCHAR(120) NOT NULL,
+    password_hash        TEXT         NOT NULL,
+    full_name            VARCHAR(120) NOT NULL,
+    phone                VARCHAR(25),
+    is_active            BOOLEAN      NOT NULL DEFAULT TRUE,
+    must_change_password BOOLEAN      NOT NULL DEFAULT FALSE,
+    failed_logins        SMALLINT     NOT NULL DEFAULT 0,
+    last_login           TIMESTAMPTZ,
+    created_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CONSTRAINT ck_users_email CHECK (email ~* '^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$'),
+    CONSTRAINT ck_users_failed CHECK (failed_logins >= 0)
+);
+
+CREATE TABLE applicants (
+    applicant_id   INT          GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    applicant_code VARCHAR(12)  NOT NULL UNIQUE
+                   DEFAULT ('APL-' || lpad(nextval('seq_applicant_code')::TEXT, 4, '0')),
+    user_id        INT          NOT NULL UNIQUE REFERENCES users(user_id) ON DELETE CASCADE,
+    national_id    VARCHAR(30)  NOT NULL UNIQUE,
+    date_of_birth  DATE,
+    district_id    SMALLINT     NOT NULL REFERENCES districts(district_id),
+    address        VARCHAR(200),
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CONSTRAINT ck_applicants_dob CHECK (date_of_birth IS NULL OR date_of_birth > DATE '1900-01-01')
+);
+
+-- 2.3 Permit catalogue --------------------------------------------------
+CREATE TABLE permit_types (
+    permit_type_id  INT           GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    code            VARCHAR(6)    NOT NULL UNIQUE,
+    name            VARCHAR(80)   NOT NULL UNIQUE,
+    category_id     SMALLINT      NOT NULL REFERENCES permit_categories(category_id),
+    description     VARCHAR(300),
+    fee             NUMERIC(12,2) NOT NULL CHECK (fee >= 0),
+    validity_months SMALLINT      NOT NULL CHECK (validity_months BETWEEN 1 AND 240),
+    processing_days SMALLINT      NOT NULL CHECK (processing_days BETWEEN 1 AND 90),
+    is_active       BOOLEAN       NOT NULL DEFAULT TRUE,
+    created_at      TIMESTAMPTZ   NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ   NOT NULL DEFAULT now()
+);
+
+CREATE TABLE required_documents (
+    required_doc_id INT          GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    permit_type_id  INT          NOT NULL REFERENCES permit_types(permit_type_id) ON DELETE CASCADE,
+    document_name   VARCHAR(80)  NOT NULL,
+    is_mandatory    BOOLEAN      NOT NULL DEFAULT TRUE,
+    CONSTRAINT uq_required_doc UNIQUE (permit_type_id, document_name)
+);
+
+-- 2.4 Applications ------------------------------------------------------
+CREATE TABLE applications (
+    application_id INT           GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    reference_no   VARCHAR(20)   NOT NULL UNIQUE,                 -- filled by trigger (DPL-2026-00001)
+    applicant_id   INT           NOT NULL REFERENCES applicants(applicant_id),
+    permit_type_id INT           NOT NULL REFERENCES permit_types(permit_type_id),
+    status         VARCHAR(16)   NOT NULL DEFAULT 'Pending',
+    purpose        TEXT,
+    fee_amount     NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (fee_amount >= 0),   -- fee snapshot at submission
+    submitted_at   TIMESTAMPTZ   NOT NULL DEFAULT now(),
+    decided_at     TIMESTAMPTZ,
+    reviewed_by    INT           REFERENCES users(user_id),
+    officer_notes  TEXT,
+    updated_at     TIMESTAMPTZ   NOT NULL DEFAULT now(),
+    CONSTRAINT ck_app_status CHECK (status IN
+        ('Draft','Pending','Under Review','Info Requested','Approved','Rejected','Withdrawn')),
+    CONSTRAINT ck_app_decision CHECK (status NOT IN ('Approved','Rejected') OR decided_at IS NOT NULL)
+);
+
+CREATE TABLE application_documents (
+    document_id     INT          GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    application_id  INT          NOT NULL REFERENCES applications(application_id) ON DELETE CASCADE,
+    required_doc_id INT          REFERENCES required_documents(required_doc_id) ON DELETE SET NULL,
+    document_name   VARCHAR(80)  NOT NULL,
+    file_name       VARCHAR(200) NOT NULL,
+    file_path       VARCHAR(400),
+    uploaded_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    is_verified     BOOLEAN      NOT NULL DEFAULT FALSE,
+    verified_by     INT          REFERENCES users(user_id),
+    verified_at     TIMESTAMPTZ
+);
+
+CREATE TABLE application_status_history (
+    history_id     INT          GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    application_id INT          NOT NULL REFERENCES applications(application_id) ON DELETE CASCADE,
+    old_status     VARCHAR(16),
+    new_status     VARCHAR(16)  NOT NULL,
+    changed_by     INT          REFERENCES users(user_id),
+    changed_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    notes          TEXT
+);
+
+-- 2.5 Licenses ----------------------------------------------------------
+CREATE TABLE licenses (
+    license_id      INT          GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    license_no      VARCHAR(24)  NOT NULL UNIQUE,                 -- filled by trigger (BTL-2026-000001)
+    application_id  INT          NOT NULL UNIQUE REFERENCES applications(application_id),
+    applicant_id    INT          NOT NULL REFERENCES applicants(applicant_id),
+    permit_type_id  INT          NOT NULL REFERENCES permit_types(permit_type_id),
+    issued_date     DATE         NOT NULL DEFAULT CURRENT_DATE,
+    expiry_date     DATE         NOT NULL,                        -- filled by trigger from validity_months
+    status          VARCHAR(10)  NOT NULL DEFAULT 'Active',
+    status_reason   VARCHAR(200),
+    issued_by       INT          REFERENCES users(user_id),
+    updated_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CONSTRAINT ck_license_status CHECK (status IN ('Active','Expired','Suspended','Revoked')),
+    CONSTRAINT ck_license_dates  CHECK (expiry_date > issued_date)
+);
+
+-- 2.6 Billing -----------------------------------------------------------
+CREATE TABLE invoices (
+    invoice_id     INT           GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    invoice_no     VARCHAR(20)   NOT NULL UNIQUE,                 -- filled by trigger (INV-2026-0001)
+    applicant_id   INT           NOT NULL REFERENCES applicants(applicant_id),
+    application_id INT           REFERENCES applications(application_id),
+    license_id     INT           REFERENCES licenses(license_id),
+    invoice_type   VARCHAR(12)   NOT NULL DEFAULT 'Application',
+    description    VARCHAR(200)  NOT NULL,
+    issued_date    DATE          NOT NULL DEFAULT CURRENT_DATE,
+    due_date       DATE          NOT NULL,
+    amount         NUMERIC(12,2) NOT NULL CHECK (amount > 0),
+    status         VARCHAR(10)   NOT NULL DEFAULT 'Unpaid',
+    paid_at        TIMESTAMPTZ,
+    CONSTRAINT ck_invoice_type   CHECK (invoice_type IN ('Application','Renewal')),
+    CONSTRAINT ck_invoice_status CHECK (status IN ('Unpaid','Paid','Overdue','Cancelled')),
+    CONSTRAINT ck_invoice_dates  CHECK (due_date >= issued_date),
+    CONSTRAINT ck_invoice_target CHECK (application_id IS NOT NULL OR license_id IS NOT NULL)
+);
+
+CREATE TABLE payments (
+    payment_id      INT           GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    invoice_id      INT           NOT NULL REFERENCES invoices(invoice_id),
+    method          VARCHAR(20)   NOT NULL,
+    amount          NUMERIC(12,2) NOT NULL CHECK (amount > 0),
+    transaction_ref VARCHAR(40)   NOT NULL UNIQUE,                -- filled by trigger (PAY-20261201-000001)
+    status          VARCHAR(10)   NOT NULL DEFAULT 'Completed',
+    payer_phone     VARCHAR(25),
+    paid_by         INT           REFERENCES users(user_id),
+    paid_at         TIMESTAMPTZ   NOT NULL DEFAULT now(),
+    CONSTRAINT ck_payment_method CHECK (method IN ('Orange Money','Afrimoney','Bank Transfer','Card')),
+    CONSTRAINT ck_payment_status CHECK (status IN ('Completed','Failed','Refunded'))
+);
+
+CREATE TABLE license_renewals (
+    renewal_id  INT         GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    license_id  INT         NOT NULL REFERENCES licenses(license_id) ON DELETE CASCADE,
+    invoice_id  INT         NOT NULL REFERENCES invoices(invoice_id),
+    old_expiry  DATE        NOT NULL,
+    new_expiry  DATE        NOT NULL,
+    renewed_by  INT         REFERENCES users(user_id),
+    renewed_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_renewal_dates CHECK (new_expiry > old_expiry)
+);
+
+-- 2.7 Notifications & audit ----------------------------------------------
+CREATE TABLE notifications (
+    notification_id INT          GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id         INT          NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    title           VARCHAR(100) NOT NULL,
+    message         VARCHAR(400) NOT NULL,
+    is_read         BOOLEAN      NOT NULL DEFAULT FALSE,
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+CREATE TABLE audit_log (
+    audit_id    BIGINT       GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id     INT,                                    -- no FK on purpose: the log must survive user deletion
+    user_name   VARCHAR(120) NOT NULL DEFAULT 'System',
+    action      VARCHAR(40)  NOT NULL,
+    entity_type VARCHAR(30),
+    entity_id   VARCHAR(40),
+    details     TEXT,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+
+/* =====================================================================
+   3. INDEXES  (foreign keys, search columns, partial indexes for hot queries)
+   ===================================================================== */
+CREATE UNIQUE INDEX ux_users_email      ON users (lower(email));
+CREATE UNIQUE INDEX ux_users_username   ON users (lower(username)) WHERE username IS NOT NULL;
+CREATE INDEX ix_users_role              ON users (role_id);
+CREATE INDEX ix_users_name              ON users (lower(full_name) text_pattern_ops);   -- fast "name LIKE 'ami%'"
+
+CREATE INDEX ix_applicants_district     ON applicants (district_id);
+
+CREATE INDEX ix_permit_types_category   ON permit_types (category_id);
+CREATE INDEX ix_permit_types_active     ON permit_types (name) WHERE is_active;
+
+CREATE INDEX ix_applications_applicant  ON applications (applicant_id, submitted_at DESC);
+CREATE INDEX ix_applications_permit     ON applications (permit_type_id);
+CREATE INDEX ix_applications_status     ON applications (status);
+CREATE INDEX ix_applications_submitted  ON applications (submitted_at DESC);
+CREATE INDEX ix_applications_open       ON applications (submitted_at)
+       WHERE status IN ('Pending','Under Review','Info Requested');          -- the officer's review queue
+
+CREATE INDEX ix_app_docs_application    ON application_documents (application_id);
+CREATE INDEX ix_history_application     ON application_status_history (application_id, changed_at);
+
+CREATE INDEX ix_licenses_applicant      ON licenses (applicant_id);
+CREATE INDEX ix_licenses_permit         ON licenses (permit_type_id);
+CREATE INDEX ix_licenses_expiry_active  ON licenses (expiry_date) WHERE status = 'Active';
+
+CREATE INDEX ix_invoices_applicant      ON invoices (applicant_id, issued_date DESC);
+CREATE INDEX ix_invoices_application    ON invoices (application_id);
+CREATE INDEX ix_invoices_license        ON invoices (license_id);
+CREATE INDEX ix_invoices_open_due       ON invoices (due_date) WHERE status IN ('Unpaid','Overdue');
+
+CREATE INDEX ix_payments_invoice        ON payments (invoice_id);
+CREATE INDEX ix_payments_paid_at        ON payments (paid_at DESC);
+CREATE INDEX ix_renewals_license        ON license_renewals (license_id);
+
+CREATE INDEX ix_notifications_user      ON notifications (user_id, created_at DESC);
+CREATE INDEX ix_notifications_unread    ON notifications (user_id) WHERE NOT is_read;
+
+CREATE INDEX ix_audit_created           ON audit_log (created_at DESC);
+CREATE INDEX ix_audit_entity            ON audit_log (entity_type, entity_id);
+CREATE INDEX ix_audit_user              ON audit_log (user_id);
+
+
+/* =====================================================================
+   4. HELPER FUNCTIONS
+   ===================================================================== */
+
+-- The app (or a procedure) can tell the triggers "who is acting" with
+--   SELECT set_config('dplms.current_user_id', '5', true);
+CREATE OR REPLACE FUNCTION fn_current_user() RETURNS INT
+LANGUAGE sql STABLE AS $$
+    SELECT NULLIF(current_setting('dplms.current_user_id', true), '')::INT
+$$;
+
+CREATE OR REPLACE FUNCTION fn_log_audit(p_user_id INT, p_action TEXT, p_entity TEXT,
+                                        p_entity_id TEXT, p_details TEXT DEFAULT NULL)
+RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    v_uid  INT := COALESCE(p_user_id, fn_current_user());
+    v_name TEXT;
+BEGIN
+    SELECT u.full_name INTO v_name FROM users u WHERE u.user_id = v_uid;
+    INSERT INTO audit_log (user_id, user_name, action, entity_type, entity_id, details)
+    VALUES (v_uid, COALESCE(v_name, 'System'), p_action, p_entity, p_entity_id, p_details);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION fn_notify(p_user_id INT, p_title TEXT, p_message TEXT)
+RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+    IF p_user_id IS NOT NULL THEN
+        INSERT INTO notifications (user_id, title, message) VALUES (p_user_id, p_title, p_message);
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION fn_assert_staff(p_user_id INT) RETURNS VOID
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM users u JOIN roles r ON r.role_id = u.role_id
+                   WHERE u.user_id = p_user_id AND u.is_active AND r.role_name IN ('ADMIN','OFFICER')) THEN
+        RAISE EXCEPTION 'Only licensing staff can perform this action';
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION fn_assert_admin(p_user_id INT) RETURNS VOID
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM users u JOIN roles r ON r.role_id = u.role_id
+                   WHERE u.user_id = p_user_id AND u.is_active AND r.role_name = 'ADMIN') THEN
+        RAISE EXCEPTION 'Only administrators can perform this action';
+    END IF;
+END;
+$$;
+
+-- Turns the stored licence status into what the screens show (adds "Expiring Soon")
+CREATE OR REPLACE FUNCTION fn_license_display_status(p_status TEXT, p_expiry DATE) RETURNS TEXT
+LANGUAGE sql STABLE AS $$
+    SELECT CASE
+             WHEN p_status = 'Active' AND p_expiry < CURRENT_DATE      THEN 'Expired'
+             WHEN p_status = 'Active' AND p_expiry <= CURRENT_DATE + 30 THEN 'Expiring Soon'
+             ELSE p_status
+           END
+$$;
+
+
+/* =====================================================================
+   5. TRIGGERS  (each trigger function is followed by its CREATE TRIGGER)
+   ===================================================================== */
+
+-- 5.1 Keep updated_at current ------------------------------------------
+CREATE OR REPLACE FUNCTION fn_set_updated_at() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.updated_at := now();
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_users_updated        BEFORE UPDATE ON users        FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at();
+CREATE TRIGGER trg_permit_types_updated BEFORE UPDATE ON permit_types FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at();
+CREATE TRIGGER trg_applications_updated BEFORE UPDATE ON applications FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at();
+CREATE TRIGGER trg_licenses_updated     BEFORE UPDATE ON licenses     FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at();
+
+-- 5.2 Never lose the last active administrator ----------------------------
+CREATE OR REPLACE FUNCTION fn_users_guard_admin() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.role_id = 1 AND OLD.is_active AND (NOT NEW.is_active OR NEW.role_id <> 1) THEN
+        IF NOT EXISTS (SELECT 1 FROM users u WHERE u.role_id = 1 AND u.is_active AND u.user_id <> OLD.user_id) THEN
+            RAISE EXCEPTION 'The last active administrator cannot be deactivated or demoted';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_users_guard_admin BEFORE UPDATE OF is_active, role_id ON users
+    FOR EACH ROW EXECUTE FUNCTION fn_users_guard_admin();
+
+-- 5.3 New application: validate, number it, snapshot the fee --------------------
+CREATE OR REPLACE FUNCTION fn_applications_before_insert() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_fee         NUMERIC;
+    v_active      BOOLEAN;
+    v_user_active BOOLEAN;
+BEGIN
+    SELECT pt.fee, pt.is_active INTO v_fee, v_active
+    FROM permit_types pt WHERE pt.permit_type_id = NEW.permit_type_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Permit type % does not exist', NEW.permit_type_id;
+    END IF;
+    IF NOT v_active THEN
+        RAISE EXCEPTION 'This permit type is not open for applications';
+    END IF;
+
+    SELECT u.is_active INTO v_user_active
+    FROM applicants ap JOIN users u ON u.user_id = ap.user_id
+    WHERE ap.applicant_id = NEW.applicant_id;
+    IF NOT COALESCE(v_user_active, FALSE) THEN
+        RAISE EXCEPTION 'The applicant account is inactive';
+    END IF;
+
+    IF NEW.reference_no IS NULL THEN
+        NEW.reference_no := 'DPL-' || to_char(now(), 'YYYY') || '-' ||
+                            lpad(nextval('seq_application_ref')::TEXT, 5, '0');
+    END IF;
+    NEW.fee_amount := v_fee;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_applications_before_insert BEFORE INSERT ON applications
+    FOR EACH ROW EXECUTE FUNCTION fn_applications_before_insert();
+
+-- 5.4 Enforce the allowed status workflow ---------------------------------------
+CREATE OR REPLACE FUNCTION fn_applications_status_flow() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.status IS DISTINCT FROM OLD.status THEN
+        IF NOT (
+              (OLD.status = 'Draft'          AND NEW.status IN ('Pending','Withdrawn'))
+           OR (OLD.status = 'Pending'        AND NEW.status IN ('Under Review','Info Requested','Approved','Rejected','Withdrawn'))
+           OR (OLD.status = 'Under Review'   AND NEW.status IN ('Info Requested','Approved','Rejected','Withdrawn'))
+           OR (OLD.status = 'Info Requested' AND NEW.status IN ('Pending','Under Review','Rejected','Withdrawn'))
+        ) THEN
+            RAISE EXCEPTION 'Invalid status change: % -> %', OLD.status, NEW.status;
+        END IF;
+        IF NEW.status IN ('Approved','Rejected') THEN
+            NEW.decided_at := now();
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_applications_status_flow BEFORE UPDATE OF status ON applications
+    FOR EACH ROW EXECUTE FUNCTION fn_applications_status_flow();
+
+-- 5.5 Status history + notification to the applicant ----------------------------
+CREATE OR REPLACE FUNCTION fn_applications_history() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_old    TEXT;
+    v_user   INT;
+    v_permit TEXT;
+    v_title  TEXT;
+    v_msg    TEXT;
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        v_old := OLD.status;
+        IF NEW.status IS NOT DISTINCT FROM OLD.status THEN
+            RETURN NEW;
+        END IF;
+    ELSE
+        v_old := NULL;
+    END IF;
+
+    SELECT ap.user_id, pt.name INTO v_user, v_permit
+    FROM applicants ap, permit_types pt
+    WHERE ap.applicant_id = NEW.applicant_id AND pt.permit_type_id = NEW.permit_type_id;
+
+    INSERT INTO application_status_history (application_id, old_status, new_status, changed_by, notes)
+    VALUES (NEW.application_id, v_old, NEW.status, COALESCE(fn_current_user(), v_user), NEW.officer_notes);
+
+    v_title := CASE NEW.status
+        WHEN 'Pending'        THEN 'Application received'
+        WHEN 'Under Review'   THEN 'Application under review'
+        WHEN 'Approved'       THEN 'Application approved'
+        WHEN 'Rejected'       THEN 'Application rejected'
+        WHEN 'Info Requested' THEN 'Additional information requested'
+        WHEN 'Withdrawn'      THEN 'Application withdrawn'
+        ELSE NULL END;
+
+    IF v_title IS NOT NULL THEN
+        v_msg := 'Your ' || v_permit || ' application ' || NEW.reference_no || ' is now "' || NEW.status || '".';
+        IF NEW.status IN ('Rejected','Info Requested') AND COALESCE(NEW.officer_notes, '') <> '' THEN
+            v_msg := v_msg || ' Officer note: ' || left(NEW.officer_notes, 200);
+        END IF;
+        PERFORM fn_notify(v_user, v_title, v_msg);
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_applications_history AFTER INSERT OR UPDATE OF status ON applications
+    FOR EACH ROW EXECUTE FUNCTION fn_applications_history();
+
+-- 5.6 Only drafts may be deleted -------------------------------------------------
+CREATE OR REPLACE FUNCTION fn_applications_block_delete() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.status <> 'Draft' THEN
+        RAISE EXCEPTION 'Submitted applications cannot be deleted (reference %). Withdraw it instead.', OLD.reference_no;
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER trg_applications_block_delete BEFORE DELETE ON applications
+    FOR EACH ROW EXECUTE FUNCTION fn_applications_block_delete();
+
+-- 5.7 Invoice numbering + default due date ------------------------------------
+CREATE OR REPLACE FUNCTION fn_invoices_before_insert() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.invoice_no IS NULL THEN
+        NEW.invoice_no := 'INV-' || to_char(now(), 'YYYY') || '-' || lpad(nextval('seq_invoice_no')::TEXT, 4, '0');
+    END IF;
+    IF NEW.due_date IS NULL THEN
+        NEW.due_date := NEW.issued_date + 7;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_invoices_before_insert BEFORE INSERT ON invoices
+    FOR EACH ROW EXECUTE FUNCTION fn_invoices_before_insert();
+
+-- 5.8 Licence numbering + expiry date from the permit's validity period ----------
+CREATE OR REPLACE FUNCTION fn_licenses_before_insert() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_code   TEXT;
+    v_months INT;
+BEGIN
+    SELECT pt.code, pt.validity_months INTO v_code, v_months
+    FROM permit_types pt WHERE pt.permit_type_id = NEW.permit_type_id;
+
+    IF NEW.license_no IS NULL THEN
+        NEW.license_no := v_code || '-' || to_char(now(), 'YYYY') || '-' || lpad(nextval('seq_license_no')::TEXT, 6, '0');
+    END IF;
+    IF NEW.expiry_date IS NULL THEN
+        NEW.expiry_date := (NEW.issued_date + make_interval(months => v_months))::DATE;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_licenses_before_insert BEFORE INSERT ON licenses
+    FOR EACH ROW EXECUTE FUNCTION fn_licenses_before_insert();
+
+-- 5.9 Payments: validate, number, then settle the invoice (and renew licences) --------
+CREATE OR REPLACE FUNCTION fn_payments_before_insert() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_status TEXT;
+BEGIN
+    SELECT i.status INTO v_status FROM invoices i WHERE i.invoice_id = NEW.invoice_id;
+    IF v_status IS NULL THEN
+        RAISE EXCEPTION 'Invoice % does not exist', NEW.invoice_id;
+    END IF;
+    IF v_status IN ('Paid','Cancelled') THEN
+        RAISE EXCEPTION 'This invoice is already % and cannot accept a payment', lower(v_status);
+    END IF;
+    IF NEW.transaction_ref IS NULL THEN
+        NEW.transaction_ref := 'PAY-' || to_char(now(), 'YYYYMMDD') || '-' || lpad(nextval('seq_payment_ref')::TEXT, 6, '0');
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_payments_before_insert BEFORE INSERT ON payments
+    FOR EACH ROW EXECUTE FUNCTION fn_payments_before_insert();
+
+CREATE OR REPLACE FUNCTION fn_payments_after_insert() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_inv  invoices%ROWTYPE;
+    v_paid NUMERIC;
+    v_user INT;
+    v_lic  RECORD;
+    v_new  DATE;
+BEGIN
+    IF NEW.status <> 'Completed' THEN
+        RETURN NEW;
+    END IF;
+
+    SELECT i.* INTO v_inv FROM invoices i WHERE i.invoice_id = NEW.invoice_id FOR UPDATE;
+    SELECT COALESCE(SUM(p.amount), 0) INTO v_paid
+    FROM payments p WHERE p.invoice_id = NEW.invoice_id AND p.status = 'Completed';
+
+    IF v_paid >= v_inv.amount THEN
+        UPDATE invoices SET status = 'Paid', paid_at = now() WHERE invoice_id = v_inv.invoice_id;
+
+        SELECT ap.user_id INTO v_user FROM applicants ap WHERE ap.applicant_id = v_inv.applicant_id;
+        PERFORM fn_notify(v_user, 'Payment received',
+                          'Le ' || to_char(NEW.amount, 'FM999,999,990.00') || ' received for ' || v_inv.invoice_no || '. Thank you.');
+
+        -- a paid RENEWAL invoice extends the licence automatically
+        IF v_inv.invoice_type = 'Renewal' AND v_inv.license_id IS NOT NULL THEN
+            SELECT l.license_id, l.status, l.expiry_date, pt.validity_months INTO v_lic
+            FROM licenses l JOIN permit_types pt ON pt.permit_type_id = l.permit_type_id
+            WHERE l.license_id = v_inv.license_id FOR UPDATE OF l;
+
+            IF FOUND THEN
+                IF v_lic.status IN ('Active','Expired') THEN
+                    v_new := (GREATEST(v_lic.expiry_date, CURRENT_DATE) + make_interval(months => v_lic.validity_months))::DATE;
+                    INSERT INTO license_renewals (license_id, invoice_id, old_expiry, new_expiry, renewed_by)
+                    VALUES (v_lic.license_id, v_inv.invoice_id, v_lic.expiry_date, v_new, fn_current_user());
+                    UPDATE licenses SET expiry_date = v_new, status = 'Active', status_reason = NULL
+                    WHERE license_id = v_lic.license_id;
+                    PERFORM fn_notify(v_user, 'License renewed',
+                                      'Your license has been renewed until ' || to_char(v_new, 'DD Mon YYYY') || '.');
+                END IF;
+            END IF;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_payments_after_insert AFTER INSERT ON payments
+    FOR EACH ROW EXECUTE FUNCTION fn_payments_after_insert();
+
+-- 5.10 Audit trail for permit-type changes and licence status changes ---------------
+CREATE OR REPLACE FUNCTION fn_audit_permit_types() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM fn_log_audit(NULL, 'PERMIT_TYPE_CREATED', 'permit_type', NEW.code,
+                             'Created "' || NEW.name || '" with fee ' || NEW.fee::TEXT);
+    ELSIF TG_OP = 'UPDATE' THEN
+        IF NEW.fee IS DISTINCT FROM OLD.fee THEN
+            PERFORM fn_log_audit(NULL, 'PERMIT_TYPE_FEE_CHANGED', 'permit_type', NEW.code,
+                                 NEW.name || ' fee changed from ' || OLD.fee::TEXT || ' to ' || NEW.fee::TEXT);
+        END IF;
+        IF NEW.is_active IS DISTINCT FROM OLD.is_active THEN
+            PERFORM fn_log_audit(NULL, 'PERMIT_TYPE_STATUS_CHANGED', 'permit_type', NEW.code,
+                                 NEW.name || CASE WHEN NEW.is_active THEN ' activated' ELSE ' deactivated' END);
+        END IF;
+    ELSE
+        PERFORM fn_log_audit(NULL, 'PERMIT_TYPE_DELETED', 'permit_type', OLD.code, 'Deleted "' || OLD.name || '"');
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_audit_permit_types AFTER INSERT OR UPDATE OR DELETE ON permit_types
+    FOR EACH ROW EXECUTE FUNCTION fn_audit_permit_types();
+
+CREATE OR REPLACE FUNCTION fn_audit_license_status() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.status IS DISTINCT FROM OLD.status THEN
+        PERFORM fn_log_audit(NULL, 'LICENSE_' || upper(NEW.status), 'license', NEW.license_no,
+                             OLD.status || ' -> ' || NEW.status || COALESCE(' (' || NEW.status_reason || ')', ''));
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_audit_license_status AFTER UPDATE OF status ON licenses
+    FOR EACH ROW EXECUTE FUNCTION fn_audit_license_status();
+
+-- 5.11 The audit log is append-only ------------------------------------------------
+CREATE OR REPLACE FUNCTION fn_audit_immutable() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'Audit log entries cannot be modified or deleted';
+END;
+$$;
+
+CREATE TRIGGER trg_audit_immutable BEFORE UPDATE OR DELETE ON audit_log
+    FOR EACH ROW EXECUTE FUNCTION fn_audit_immutable();
+
+
+/* =====================================================================
+   6. VIEWS  (what the screens read)
+   ===================================================================== */
+
+CREATE OR REPLACE VIEW vw_payment_details AS
+SELECT p.payment_id, p.paid_at, p.amount, p.method, p.transaction_ref,
+       i.invoice_no, i.invoice_type, i.applicant_id,
+       COALESCE(a.permit_type_id, l.permit_type_id) AS permit_type_id
+FROM payments p
+JOIN invoices i          ON i.invoice_id = p.invoice_id
+LEFT JOIN applications a ON a.application_id = i.application_id
+LEFT JOIN licenses l     ON l.license_id = i.license_id
+WHERE p.status = 'Completed';
+
+-- My Applications (applicant) / Review Applications (admin) tables
+CREATE OR REPLACE VIEW vw_application_details AS
+SELECT a.application_id, a.reference_no, a.applicant_id, ap.applicant_code,
+       u.full_name AS applicant_name,
+       a.permit_type_id, pt.code AS permit_code, pt.name AS permit_type, pc.name AS category,
+       a.status, a.fee_amount, a.purpose, a.submitted_at, a.decided_at,
+       a.officer_notes, a.reviewed_by, rv.full_name AS reviewer_name,
+       (SELECT count(*) FROM application_documents d WHERE d.application_id = a.application_id) AS documents_uploaded,
+       (SELECT count(*) FROM application_documents d WHERE d.application_id = a.application_id AND d.is_verified) AS documents_verified,
+       (SELECT i.status FROM invoices i
+         WHERE i.application_id = a.application_id AND i.invoice_type = 'Application'
+         ORDER BY i.invoice_id DESC LIMIT 1) AS payment_status
+FROM applications a
+JOIN applicants ap        ON ap.applicant_id = a.applicant_id
+JOIN users u              ON u.user_id = ap.user_id
+JOIN permit_types pt      ON pt.permit_type_id = a.permit_type_id
+JOIN permit_categories pc ON pc.category_id = pt.category_id
+LEFT JOIN users rv        ON rv.user_id = a.reviewed_by;
+
+CREATE OR REPLACE VIEW vw_review_queue AS
+SELECT v.*, (CURRENT_DATE - v.submitted_at::DATE) AS days_waiting
+FROM vw_application_details v
+WHERE v.status IN ('Pending','Under Review','Info Requested')
+ORDER BY v.submitted_at;
+
+CREATE OR REPLACE VIEW vw_license_details AS
+SELECT l.license_id, l.license_no, l.application_id, l.applicant_id, ap.applicant_code,
+       u.full_name AS holder_name, l.permit_type_id, pt.name AS permit_type,
+       l.issued_date, l.expiry_date, l.status AS stored_status,
+       fn_license_display_status(l.status, l.expiry_date) AS status,
+       (l.expiry_date - CURRENT_DATE) AS days_to_expiry, l.status_reason
+FROM licenses l
+JOIN applicants ap   ON ap.applicant_id = l.applicant_id
+JOIN users u         ON u.user_id = ap.user_id
+JOIN permit_types pt ON pt.permit_type_id = l.permit_type_id;
+
+CREATE OR REPLACE VIEW vw_expiring_licenses AS
+SELECT * FROM vw_license_details
+WHERE stored_status = 'Active' AND expiry_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 60
+ORDER BY expiry_date;
+
+CREATE OR REPLACE VIEW vw_invoice_details AS
+SELECT i.invoice_id, i.invoice_no, i.applicant_id, i.application_id, i.license_id, i.invoice_type,
+       i.description, i.issued_date, i.due_date, i.amount,
+       CASE WHEN i.status = 'Unpaid' AND i.due_date < CURRENT_DATE THEN 'Overdue' ELSE i.status END AS status,
+       i.paid_at,
+       COALESCE((SELECT SUM(p.amount) FROM payments p
+                 WHERE p.invoice_id = i.invoice_id AND p.status = 'Completed'), 0) AS amount_paid
+FROM invoices i;
+
+CREATE OR REPLACE VIEW vw_applicant_directory AS
+SELECT ap.applicant_id, ap.applicant_code, ap.user_id, u.full_name, u.phone, u.email,
+       d.name AS district, d.region, ap.national_id, u.created_at AS registered_at, u.is_active,
+       (SELECT count(*) FROM applications a WHERE a.applicant_id = ap.applicant_id) AS applications_count,
+       (SELECT count(*) FROM licenses l WHERE l.applicant_id = ap.applicant_id AND l.status = 'Active') AS active_licenses
+FROM applicants ap
+JOIN users u     ON u.user_id = ap.user_id
+JOIN districts d ON d.district_id = ap.district_id;
+
+CREATE OR REPLACE VIEW vw_permit_type_catalog AS
+SELECT pt.permit_type_id, pt.code, pt.name, pc.name AS category, pt.description, pt.fee,
+       pt.validity_months, pt.processing_days, pt.is_active,
+       count(rd.required_doc_id) AS documents_required,
+       COALESCE(string_agg(rd.document_name, E'\n' ORDER BY rd.required_doc_id), '') AS required_documents
+FROM permit_types pt
+JOIN permit_categories pc       ON pc.category_id = pt.category_id
+LEFT JOIN required_documents rd ON rd.permit_type_id = pt.permit_type_id
+GROUP BY pt.permit_type_id, pc.name;
+
+CREATE OR REPLACE VIEW vw_audit_log AS
+SELECT audit_id, created_at, user_name, action, entity_type, entity_id, details
+FROM audit_log
+ORDER BY created_at DESC, audit_id DESC;
+
+-- Dashboard / report building blocks
+CREATE OR REPLACE VIEW vw_monthly_applications AS
+SELECT m.month_start::DATE AS month_start, to_char(m.month_start, 'Mon') AS month_label, count(*) AS total_applications
+FROM (SELECT date_trunc('month', a.submitted_at) AS month_start
+      FROM applications a
+      WHERE a.submitted_at >= date_trunc('month', now()) - INTERVAL '5 months') m
+GROUP BY m.month_start
+ORDER BY m.month_start;
+
+CREATE OR REPLACE VIEW vw_category_share AS
+SELECT pc.name AS category,
+       count(a.application_id) AS total_applications,
+       ROUND(100.0 * count(a.application_id) / NULLIF(SUM(count(a.application_id)) OVER (), 0), 0) AS percentage
+FROM permit_categories pc
+JOIN permit_types pt        ON pt.category_id = pc.category_id
+LEFT JOIN applications a    ON a.permit_type_id = pt.permit_type_id
+GROUP BY pc.name
+ORDER BY total_applications DESC;
+
+
+/* =====================================================================
+   7. FUNCTIONS  (return a value or a result set to the Python layer)
+   ===================================================================== */
+
+-- 7.1 Login. Returns one row on success, no rows on failure. 5 bad attempts lock the account.
+CREATE OR REPLACE FUNCTION fn_authenticate(p_login TEXT, p_password TEXT)
+RETURNS TABLE (user_id INT, full_name TEXT, role_name TEXT, must_change_password BOOLEAN, applicant_id INT)
+LANGUAGE plpgsql AS $$
+#variable_conflict use_column
+DECLARE
+    v_user users%ROWTYPE;
+BEGIN
+    SELECT u.* INTO v_user FROM users u
+    WHERE lower(u.email) = lower(trim(p_login)) OR lower(u.username) = lower(trim(p_login))
+    LIMIT 1;
+
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+
+    IF NOT v_user.is_active OR v_user.failed_logins >= 5 THEN
+        PERFORM fn_log_audit(v_user.user_id, 'LOGIN_BLOCKED', 'user', v_user.user_id::TEXT, 'Inactive or locked account');
+        RETURN;
+    END IF;
+
+    IF v_user.password_hash = crypt(p_password, v_user.password_hash) THEN
+        UPDATE users u SET failed_logins = 0, last_login = now() WHERE u.user_id = v_user.user_id;
+        PERFORM fn_log_audit(v_user.user_id, 'LOGIN', 'user', v_user.user_id::TEXT, 'Successful sign in');
+        RETURN QUERY
+        SELECT v_user.user_id, v_user.full_name::TEXT, r.role_name::TEXT, v_user.must_change_password, a.applicant_id
+        FROM roles r
+        LEFT JOIN applicants a ON a.user_id = v_user.user_id
+        WHERE r.role_id = v_user.role_id;
+    ELSE
+        UPDATE users u SET failed_logins = u.failed_logins + 1 WHERE u.user_id = v_user.user_id;
+        PERFORM fn_log_audit(v_user.user_id, 'LOGIN_FAILED', 'user', v_user.user_id::TEXT, 'Wrong password');
+    END IF;
+END;
+$$;
+
+-- 7.2 Self-registration of an applicant (user + applicant rows in one atomic call)
+CREATE OR REPLACE FUNCTION fn_register_applicant(
+    p_full_name TEXT, p_email TEXT, p_phone TEXT, p_password TEXT,
+    p_national_id TEXT, p_district TEXT, p_dob DATE DEFAULT NULL, p_address TEXT DEFAULT NULL)
+RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE
+    v_district_id SMALLINT;
+    v_user_id     INT;
+    v_applicant   INT;
+BEGIN
+    IF length(COALESCE(p_password, '')) < 8 THEN
+        RAISE EXCEPTION 'Password must be at least 8 characters long';
+    END IF;
+
+    SELECT d.district_id INTO v_district_id FROM districts d WHERE lower(d.name) = lower(trim(p_district));
+    IF v_district_id IS NULL THEN
+        RAISE EXCEPTION 'Unknown district: %', p_district;
+    END IF;
+
+    INSERT INTO users (role_id, email, password_hash, full_name, phone)
+    VALUES (3, lower(trim(p_email)), crypt(p_password, gen_salt('bf')), trim(p_full_name), p_phone)
+    RETURNING user_id INTO v_user_id;
+
+    INSERT INTO applicants (user_id, national_id, date_of_birth, district_id, address)
+    VALUES (v_user_id, trim(p_national_id), p_dob, v_district_id, p_address)
+    RETURNING applicant_id INTO v_applicant;
+
+    PERFORM fn_notify(v_user_id, 'Welcome to DPLMS', 'Your account has been created. You can now apply for permits online.');
+    PERFORM fn_log_audit(v_user_id, 'USER_REGISTERED', 'user', v_user_id::TEXT, 'Applicant account created');
+    RETURN v_applicant;
+EXCEPTION
+    WHEN unique_violation THEN
+        RAISE EXCEPTION 'An account with this email or national ID already exists';
+END;
+$$;
+
+-- 7.3 Change own password. Returns FALSE when the old password is wrong.
+CREATE OR REPLACE FUNCTION fn_change_password(p_user_id INT, p_old TEXT, p_new TEXT)
+RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE
+    v_hash TEXT;
+BEGIN
+    SELECT u.password_hash INTO v_hash FROM users u WHERE u.user_id = p_user_id;
+    IF v_hash IS NULL OR v_hash <> crypt(p_old, v_hash) THEN
+        RETURN FALSE;
+    END IF;
+    IF length(COALESCE(p_new, '')) < 8 THEN
+        RAISE EXCEPTION 'Password must be at least 8 characters long';
+    END IF;
+    IF p_new = p_old THEN
+        RAISE EXCEPTION 'The new password must be different from the current one';
+    END IF;
+    UPDATE users SET password_hash = crypt(p_new, gen_salt('bf')), must_change_password = FALSE, failed_logins = 0
+    WHERE user_id = p_user_id;
+    PERFORM fn_log_audit(p_user_id, 'PASSWORD_CHANGED', 'user', p_user_id::TEXT, NULL);
+    RETURN TRUE;
+END;
+$$;
+
+-- 7.4 Admin creates a staff account; the temporary password is returned ONCE.
+CREATE OR REPLACE FUNCTION fn_create_staff_user(
+    p_admin_id INT, p_full_name TEXT, p_email TEXT, p_phone TEXT, p_role_name TEXT, p_username TEXT DEFAULT NULL)
+RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE
+    v_role_id SMALLINT;
+    v_temp    TEXT := 'Tmp-' || encode(gen_random_bytes(5), 'hex');
+    v_id      INT;
+BEGIN
+    PERFORM fn_assert_admin(p_admin_id);
+    SELECT r.role_id INTO v_role_id FROM roles r WHERE r.role_name = upper(p_role_name) AND r.role_name IN ('ADMIN','OFFICER');
+    IF v_role_id IS NULL THEN
+        RAISE EXCEPTION 'Role must be ADMIN or OFFICER';
+    END IF;
+    INSERT INTO users (role_id, username, email, password_hash, full_name, phone, must_change_password)
+    VALUES (v_role_id, p_username, lower(trim(p_email)), crypt(v_temp, gen_salt('bf')), trim(p_full_name), p_phone, TRUE)
+    RETURNING user_id INTO v_id;
+    PERFORM fn_log_audit(p_admin_id, 'STAFF_CREATED', 'user', v_id::TEXT, p_full_name || ' (' || upper(p_role_name) || ')');
+    RETURN v_temp;
+EXCEPTION
+    WHEN unique_violation THEN
+        RAISE EXCEPTION 'A user with this email or username already exists';
+END;
+$$;
+
+-- 7.5 Admin resets anybody's password (also unlocks the account); returns the temporary password.
+CREATE OR REPLACE FUNCTION fn_reset_password(p_admin_id INT, p_user_id INT)
+RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE
+    v_temp TEXT := 'Tmp-' || encode(gen_random_bytes(5), 'hex');
+BEGIN
+    PERFORM fn_assert_admin(p_admin_id);
+    UPDATE users SET password_hash = crypt(v_temp, gen_salt('bf')), must_change_password = TRUE, failed_logins = 0
+    WHERE user_id = p_user_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'User not found';
+    END IF;
+    PERFORM fn_log_audit(p_admin_id, 'PASSWORD_RESET', 'user', p_user_id::TEXT, 'Temporary password issued');
+    RETURN v_temp;
+END;
+$$;
+
+-- 7.6 Submit an application: creates the application AND its fee invoice atomically. Returns the reference no.
+CREATE OR REPLACE FUNCTION fn_submit_application(p_applicant_id INT, p_permit_type_id INT, p_purpose TEXT DEFAULT NULL)
+RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE
+    v_user INT;
+    v_app  INT;
+    v_ref  TEXT;
+    v_pt   permit_types%ROWTYPE;
+BEGIN
+    SELECT ap.user_id INTO v_user FROM applicants ap WHERE ap.applicant_id = p_applicant_id;
+    IF v_user IS NULL THEN
+        RAISE EXCEPTION 'Applicant not found';
+    END IF;
+    PERFORM set_config('dplms.current_user_id', v_user::TEXT, true);
+
+    IF EXISTS (SELECT 1 FROM applications a
+               WHERE a.applicant_id = p_applicant_id AND a.permit_type_id = p_permit_type_id
+                 AND a.status IN ('Pending','Under Review','Info Requested')) THEN
+        RAISE EXCEPTION 'You already have an open application for this permit type';
+    END IF;
+
+    INSERT INTO applications (applicant_id, permit_type_id, purpose)
+    VALUES (p_applicant_id, p_permit_type_id, p_purpose)
+    RETURNING application_id, reference_no INTO v_app, v_ref;
+
+    SELECT pt.* INTO v_pt FROM permit_types pt WHERE pt.permit_type_id = p_permit_type_id;
+    IF v_pt.fee > 0 THEN
+        INSERT INTO invoices (applicant_id, application_id, invoice_type, description, amount, due_date)
+        VALUES (p_applicant_id, v_app, 'Application', 'Application fee - ' || v_pt.name, v_pt.fee, CURRENT_DATE + 7);
+    END IF;
+
+    PERFORM fn_log_audit(v_user, 'APPLICATION_SUBMITTED', 'application', v_ref, v_pt.name);
+    RETURN v_ref;
+END;
+$$;
+
+-- 7.7 Attach an uploaded document (the file itself stays on disk; only its name/path is stored)
+CREATE OR REPLACE FUNCTION fn_attach_document(p_application_id INT, p_document_name TEXT, p_file_name TEXT, p_file_path TEXT DEFAULT NULL)
+RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE
+    v_pt     INT;
+    v_status TEXT;
+    v_req    INT;
+    v_id     INT;
+BEGIN
+    SELECT a.permit_type_id, a.status INTO v_pt, v_status FROM applications a WHERE a.application_id = p_application_id;
+    IF v_pt IS NULL THEN
+        RAISE EXCEPTION 'Application not found';
+    END IF;
+    IF v_status NOT IN ('Draft','Pending','Info Requested') THEN
+        RAISE EXCEPTION 'Documents can no longer be added to an application that is %', lower(v_status);
+    END IF;
+    SELECT rd.required_doc_id INTO v_req FROM required_documents rd
+    WHERE rd.permit_type_id = v_pt AND lower(rd.document_name) = lower(p_document_name);
+
+    INSERT INTO application_documents (application_id, required_doc_id, document_name, file_name, file_path)
+    VALUES (p_application_id, v_req, p_document_name, p_file_name, p_file_path)
+    RETURNING document_id INTO v_id;
+    RETURN v_id;
+END;
+$$;
+
+-- 7.8 Pay an invoice (full amount). Returns the transaction reference.
+--     p_method must be: 'Orange Money', 'Afrimoney', 'Bank Transfer' or 'Card'
+CREATE OR REPLACE FUNCTION fn_pay_invoice(p_invoice_id INT, p_user_id INT, p_method TEXT, p_amount NUMERIC, p_payer_phone TEXT DEFAULT NULL)
+RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE
+    v_inv   invoices%ROWTYPE;
+    v_owner INT;
+    v_ref   TEXT;
+BEGIN
+    SELECT i.* INTO v_inv FROM invoices i WHERE i.invoice_id = p_invoice_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Invoice not found';
+    END IF;
+    SELECT ap.user_id INTO v_owner FROM applicants ap WHERE ap.applicant_id = v_inv.applicant_id;
+    IF p_user_id IS DISTINCT FROM v_owner AND NOT EXISTS (
+           SELECT 1 FROM users u JOIN roles r ON r.role_id = u.role_id
+           WHERE u.user_id = p_user_id AND r.role_name IN ('ADMIN','OFFICER')) THEN
+        RAISE EXCEPTION 'You can only pay your own invoices';
+    END IF;
+    IF v_inv.status IN ('Paid','Cancelled') THEN
+        RAISE EXCEPTION 'Invoice % is already %', v_inv.invoice_no, lower(v_inv.status);
+    END IF;
+    IF p_amount <> v_inv.amount THEN
+        RAISE EXCEPTION 'The amount must equal the invoice total of Le %', to_char(v_inv.amount, 'FM999,999,990.00');
+    END IF;
+
+    PERFORM set_config('dplms.current_user_id', p_user_id::TEXT, true);
+    INSERT INTO payments (invoice_id, method, amount, payer_phone, paid_by)
+    VALUES (p_invoice_id, p_method, p_amount, p_payer_phone, p_user_id)
+    RETURNING transaction_ref INTO v_ref;            -- trigger then marks the invoice Paid / renews the licence
+
+    PERFORM fn_log_audit(p_user_id, 'PAYMENT_MADE', 'invoice', v_inv.invoice_no, 'Paid via ' || p_method || ' (' || v_ref || ')');
+    RETURN v_ref;
+END;
+$$;
+
+-- 7.9 Request a licence renewal: creates the renewal invoice, returns its number.
+--     When that invoice is paid, the trigger extends the licence automatically.
+CREATE OR REPLACE FUNCTION fn_request_license_renewal(p_license_id INT, p_user_id INT)
+RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE
+    v_lic   RECORD;
+    v_owner INT;
+    v_inv   TEXT;
+BEGIN
+    SELECT l.license_id, l.applicant_id, l.status, l.expiry_date, pt.name AS permit_name, pt.fee INTO v_lic
+    FROM licenses l JOIN permit_types pt ON pt.permit_type_id = l.permit_type_id
+    WHERE l.license_id = p_license_id FOR UPDATE OF l;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'License not found';
+    END IF;
+
+    SELECT ap.user_id INTO v_owner FROM applicants ap WHERE ap.applicant_id = v_lic.applicant_id;
+    IF p_user_id IS DISTINCT FROM v_owner AND NOT EXISTS (
+           SELECT 1 FROM users u JOIN roles r ON r.role_id = u.role_id
+           WHERE u.user_id = p_user_id AND r.role_name IN ('ADMIN','OFFICER')) THEN
+        RAISE EXCEPTION 'You can only renew your own licenses';
+    END IF;
+    IF v_lic.status IN ('Suspended','Revoked') THEN
+        RAISE EXCEPTION 'A % license cannot be renewed', lower(v_lic.status);
+    END IF;
+    IF v_lic.expiry_date > CURRENT_DATE + 90 THEN
+        RAISE EXCEPTION 'Renewal opens 90 days before the expiry date (%)', to_char(v_lic.expiry_date, 'DD Mon YYYY');
+    END IF;
+    IF EXISTS (SELECT 1 FROM invoices i WHERE i.license_id = p_license_id
+               AND i.invoice_type = 'Renewal' AND i.status IN ('Unpaid','Overdue')) THEN
+        RAISE EXCEPTION 'There is already an unpaid renewal invoice for this license';
+    END IF;
+
+    PERFORM set_config('dplms.current_user_id', p_user_id::TEXT, true);
+    INSERT INTO invoices (applicant_id, license_id, invoice_type, description, amount, due_date)
+    VALUES (v_lic.applicant_id, p_license_id, 'Renewal', 'License renewal - ' || v_lic.permit_name, v_lic.fee, CURRENT_DATE + 7)
+    RETURNING invoice_no INTO v_inv;
+
+    PERFORM fn_log_audit(p_user_id, 'RENEWAL_REQUESTED', 'license', p_license_id::TEXT, v_inv);
+    RETURN v_inv;
+END;
+$$;
+
+-- 7.10 Dashboard numbers ---------------------------------------------------------------
+CREATE OR REPLACE FUNCTION fn_applicant_dashboard_stats(p_applicant_id INT)
+RETURNS TABLE (active_licenses BIGINT, expiring_soon BIGINT, pending_applications BIGINT,
+               fees_due NUMERIC, unpaid_invoices BIGINT, unread_alerts BIGINT)
+LANGUAGE plpgsql STABLE AS $$
+#variable_conflict use_column
+BEGIN
+    RETURN QUERY
+    SELECT
+      (SELECT count(*) FROM licenses l WHERE l.applicant_id = p_applicant_id
+          AND fn_license_display_status(l.status, l.expiry_date) IN ('Active','Expiring Soon')),
+      (SELECT count(*) FROM licenses l WHERE l.applicant_id = p_applicant_id
+          AND fn_license_display_status(l.status, l.expiry_date) = 'Expiring Soon'),
+      (SELECT count(*) FROM applications a WHERE a.applicant_id = p_applicant_id
+          AND a.status IN ('Pending','Under Review','Info Requested')),
+      (SELECT COALESCE(SUM(i.amount), 0) FROM invoices i WHERE i.applicant_id = p_applicant_id
+          AND i.status IN ('Unpaid','Overdue')),
+      (SELECT count(*) FROM invoices i WHERE i.applicant_id = p_applicant_id
+          AND i.status IN ('Unpaid','Overdue')),
+      (SELECT count(*) FROM notifications n JOIN applicants ap ON ap.user_id = n.user_id
+          WHERE ap.applicant_id = p_applicant_id AND NOT n.is_read);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION fn_admin_dashboard_stats()
+RETURNS TABLE (total_applications BIGINT, pending_review BIGINT, older_than_7_days BIGINT,
+               approved_this_month BIGINT, approval_rate NUMERIC, revenue_this_month NUMERIC)
+LANGUAGE plpgsql STABLE AS $$
+#variable_conflict use_column
+BEGIN
+    RETURN QUERY
+    SELECT
+      (SELECT count(*) FROM applications),
+      (SELECT count(*) FROM applications a WHERE a.status IN ('Pending','Under Review','Info Requested')),
+      (SELECT count(*) FROM applications a WHERE a.status IN ('Pending','Under Review','Info Requested')
+          AND a.submitted_at < now() - INTERVAL '7 days'),
+      (SELECT count(*) FROM applications a WHERE a.status = 'Approved' AND a.decided_at >= date_trunc('month', now())),
+      (SELECT ROUND(100.0 * count(*) FILTER (WHERE a.status = 'Approved')
+                    / NULLIF(count(*) FILTER (WHERE a.status IN ('Approved','Rejected')), 0), 1)
+         FROM applications a),
+      (SELECT COALESCE(SUM(pd.amount), 0) FROM vw_payment_details pd WHERE pd.paid_at >= date_trunc('month', now()));
+END;
+$$;
+
+-- 7.11 Reports ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION fn_report_summary(p_from DATE, p_to DATE)
+RETURNS TABLE (total_applications BIGINT, approved_count BIGINT, approval_rate NUMERIC,
+               revenue_total NUMERIC, avg_processing_days NUMERIC)
+LANGUAGE plpgsql STABLE AS $$
+#variable_conflict use_column
+BEGIN
+    RETURN QUERY
+    SELECT count(*),
+           count(*) FILTER (WHERE a.status = 'Approved'),
+           ROUND(100.0 * count(*) FILTER (WHERE a.status = 'Approved')
+                 / NULLIF(count(*) FILTER (WHERE a.status IN ('Approved','Rejected')), 0), 1),
+           COALESCE((SELECT SUM(pd.amount) FROM vw_payment_details pd WHERE pd.paid_at::DATE BETWEEN p_from AND p_to), 0),
+           ROUND(AVG(a.decided_at::DATE - a.submitted_at::DATE) FILTER (WHERE a.decided_at IS NOT NULL), 1)
+    FROM applications a
+    WHERE a.submitted_at::DATE BETWEEN p_from AND p_to;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION fn_report_by_permit_type(p_from DATE, p_to DATE)
+RETURNS TABLE (permit_type_name TEXT, total_applications BIGINT, approved_count BIGINT,
+               rejected_count BIGINT, revenue_total NUMERIC)
+LANGUAGE plpgsql STABLE AS $$
+#variable_conflict use_column
+BEGIN
+    RETURN QUERY
+    SELECT pt.name::TEXT,
+           count(a.application_id),
+           count(a.application_id) FILTER (WHERE a.status = 'Approved'),
+           count(a.application_id) FILTER (WHERE a.status = 'Rejected'),
+           COALESCE((SELECT SUM(pd.amount) FROM vw_payment_details pd
+                     WHERE pd.permit_type_id = pt.permit_type_id AND pd.paid_at::DATE BETWEEN p_from AND p_to), 0)
+    FROM permit_types pt
+    LEFT JOIN applications a ON a.permit_type_id = pt.permit_type_id AND a.submitted_at::DATE BETWEEN p_from AND p_to
+    GROUP BY pt.permit_type_id, pt.name
+    ORDER BY 2 DESC, 1;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION fn_revenue_by_month(p_months INT DEFAULT 6)
+RETURNS TABLE (month_start DATE, month_label TEXT, revenue NUMERIC)
+LANGUAGE plpgsql STABLE AS $$
+#variable_conflict use_column
+BEGIN
+    RETURN QUERY
+    SELECT g.m::DATE, to_char(g.m, 'Mon')::TEXT,
+           COALESCE((SELECT SUM(pd.amount) FROM vw_payment_details pd WHERE date_trunc('month', pd.paid_at) = g.m), 0)
+    FROM generate_series(date_trunc('month', now()) - make_interval(months => p_months - 1),
+                         date_trunc('month', now()), INTERVAL '1 month') AS g(m)
+    ORDER BY g.m;
+END;
+$$;
+
+
+/* =====================================================================
+   8. STORED PROCEDURES  (actions; every CALL is one atomic transaction)
+   ===================================================================== */
+
+-- 8.1 Issue a licence for an approved application
+CREATE OR REPLACE PROCEDURE sp_issue_license(p_application_id INT, p_officer_id INT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_no   TEXT;
+    v_user INT;
+BEGIN
+    PERFORM fn_assert_staff(p_officer_id);
+    PERFORM set_config('dplms.current_user_id', p_officer_id::TEXT, true);
+
+    INSERT INTO licenses (application_id, applicant_id, permit_type_id, issued_by)
+    SELECT a.application_id, a.applicant_id, a.permit_type_id, p_officer_id
+    FROM applications a WHERE a.application_id = p_application_id AND a.status = 'Approved';
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Only an approved application can receive a license';
+    END IF;
+
+    SELECT l.license_no, ap.user_id INTO v_no, v_user
+    FROM licenses l JOIN applicants ap ON ap.applicant_id = l.applicant_id
+    WHERE l.application_id = p_application_id;
+
+    PERFORM fn_notify(v_user, 'License issued', 'Your license ' || v_no || ' has been issued and is now active.');
+    PERFORM fn_log_audit(p_officer_id, 'LICENSE_ISSUED', 'license', v_no, NULL);
+END;
+$$;
+
+-- 8.2 Officer decision: Under Review / Approved / Rejected / Info Requested
+--     Approval needs a paid fee, then the licence is issued in the SAME transaction.
+CREATE OR REPLACE PROCEDURE sp_decide_application(p_application_id INT, p_officer_id INT, p_new_status TEXT, p_notes TEXT DEFAULT NULL)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_app applications%ROWTYPE;
+BEGIN
+    PERFORM fn_assert_staff(p_officer_id);
+    PERFORM set_config('dplms.current_user_id', p_officer_id::TEXT, true);
+
+    SELECT a.* INTO v_app FROM applications a WHERE a.application_id = p_application_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Application not found';
+    END IF;
+    IF p_new_status NOT IN ('Under Review','Approved','Rejected','Info Requested') THEN
+        RAISE EXCEPTION 'Officers can only set: Under Review, Approved, Rejected or Info Requested';
+    END IF;
+    IF p_new_status IN ('Rejected','Info Requested') AND COALESCE(trim(p_notes), '') = '' THEN
+        RAISE EXCEPTION 'Please add a note explaining the decision';
+    END IF;
+    IF p_new_status = 'Approved' AND EXISTS (
+           SELECT 1 FROM invoices i
+           WHERE i.application_id = p_application_id AND i.invoice_type = 'Application' AND i.status IN ('Unpaid','Overdue')) THEN
+        RAISE EXCEPTION 'The application fee has not been paid yet';
+    END IF;
+
+    UPDATE applications
+    SET status = p_new_status, reviewed_by = p_officer_id, officer_notes = COALESCE(p_notes, officer_notes)
+    WHERE application_id = p_application_id;
+
+    IF p_new_status = 'Approved' THEN
+        CALL sp_issue_license(p_application_id, p_officer_id);
+    END IF;
+    PERFORM fn_log_audit(p_officer_id, 'APPLICATION_' || upper(replace(p_new_status, ' ', '_')),
+                         'application', v_app.reference_no, p_notes);
+END;
+$$;
+
+-- 8.3 Tick / untick a document as verified
+CREATE OR REPLACE PROCEDURE sp_verify_document(p_document_id INT, p_officer_id INT, p_verified BOOLEAN DEFAULT TRUE)
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM fn_assert_staff(p_officer_id);
+    UPDATE application_documents
+    SET is_verified = p_verified,
+        verified_by = CASE WHEN p_verified THEN p_officer_id END,
+        verified_at = CASE WHEN p_verified THEN now() END
+    WHERE document_id = p_document_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Document not found';
+    END IF;
+END;
+$$;
+
+-- 8.4 Applicant withdraws an application (its unpaid invoice is cancelled in the same transaction)
+CREATE OR REPLACE PROCEDURE sp_withdraw_application(p_application_id INT, p_user_id INT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_app   applications%ROWTYPE;
+    v_owner INT;
+BEGIN
+    SELECT a.* INTO v_app FROM applications a WHERE a.application_id = p_application_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Application not found';
+    END IF;
+    SELECT ap.user_id INTO v_owner FROM applicants ap WHERE ap.applicant_id = v_app.applicant_id;
+    IF v_owner IS DISTINCT FROM p_user_id THEN
+        RAISE EXCEPTION 'You can only withdraw your own applications';
+    END IF;
+    IF v_app.status NOT IN ('Draft','Pending','Under Review','Info Requested') THEN
+        RAISE EXCEPTION 'An application that is already % cannot be withdrawn', lower(v_app.status);
+    END IF;
+
+    PERFORM set_config('dplms.current_user_id', p_user_id::TEXT, true);
+    UPDATE applications SET status = 'Withdrawn' WHERE application_id = p_application_id;
+    UPDATE invoices SET status = 'Cancelled'
+    WHERE application_id = p_application_id AND status IN ('Unpaid','Overdue');
+    PERFORM fn_log_audit(p_user_id, 'APPLICATION_WITHDRAWN', 'application', v_app.reference_no, NULL);
+END;
+$$;
+
+-- 8.5 Suspend / revoke / reinstate a licence
+CREATE OR REPLACE PROCEDURE sp_change_license_status(p_license_id INT, p_officer_id INT, p_new_status TEXT, p_reason TEXT DEFAULT NULL)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_lic  licenses%ROWTYPE;
+    v_user INT;
+BEGIN
+    PERFORM fn_assert_staff(p_officer_id);
+    PERFORM set_config('dplms.current_user_id', p_officer_id::TEXT, true);
+
+    SELECT l.* INTO v_lic FROM licenses l WHERE l.license_id = p_license_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'License not found';
+    END IF;
+    IF p_new_status NOT IN ('Active','Suspended','Revoked') THEN
+        RAISE EXCEPTION 'New status must be Active (reinstate), Suspended or Revoked';
+    END IF;
+    IF v_lic.status = 'Revoked' THEN
+        RAISE EXCEPTION 'A revoked license cannot be changed';
+    END IF;
+    IF p_new_status IN ('Suspended','Revoked') AND COALESCE(trim(p_reason), '') = '' THEN
+        RAISE EXCEPTION 'Please give a reason';
+    END IF;
+    IF p_new_status = 'Active' AND (v_lic.status <> 'Suspended' OR v_lic.expiry_date < CURRENT_DATE) THEN
+        RAISE EXCEPTION 'Only a suspended license that has not expired can be reinstated (use renewal for expired ones)';
+    END IF;
+
+    UPDATE licenses SET status = p_new_status, status_reason = p_reason WHERE license_id = p_license_id;
+
+    SELECT ap.user_id INTO v_user FROM applicants ap WHERE ap.applicant_id = v_lic.applicant_id;
+    PERFORM fn_notify(v_user, 'License ' || lower(CASE WHEN p_new_status = 'Active' THEN 'reinstated' ELSE p_new_status END),
+                      'License ' || v_lic.license_no || ' is now ' || lower(p_new_status) ||
+                      COALESCE('. Reason: ' || p_reason, '.'));
+END;
+$$;
+
+-- 8.6 Mark all of a user's notifications as read
+CREATE OR REPLACE PROCEDURE sp_mark_notifications_read(p_user_id INT)
+LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE notifications SET is_read = TRUE WHERE user_id = p_user_id AND NOT is_read;
+END;
+$$;
+
+-- 8.7 Nightly maintenance - call it when the app starts, or schedule it (pg_cron / Task Scheduler)
+CREATE OR REPLACE PROCEDURE sp_run_maintenance()
+LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE invoices SET status = 'Overdue' WHERE status = 'Unpaid' AND due_date < CURRENT_DATE;
+    UPDATE licenses SET status = 'Expired' WHERE status = 'Active' AND expiry_date < CURRENT_DATE;
+
+    -- remind holders of licences expiring within 30 days (at most once a week per licence)
+    INSERT INTO notifications (user_id, title, message)
+    SELECT ap.user_id, 'License expiring soon',
+           'License ' || l.license_no || ' expires on ' || to_char(l.expiry_date, 'DD Mon YYYY') || '. Renew it to avoid penalties.'
+    FROM licenses l
+    JOIN applicants ap ON ap.applicant_id = l.applicant_id
+    WHERE l.status = 'Active'
+      AND l.expiry_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 30
+      AND NOT EXISTS (SELECT 1 FROM notifications n
+                      WHERE n.user_id = ap.user_id AND n.title = 'License expiring soon'
+                        AND n.message LIKE '%' || l.license_no || '%'
+                        AND n.created_at > now() - INTERVAL '7 days');
+END;
+$$;
+
+
+/* =====================================================================
+   9. REFERENCE DATA
+   ===================================================================== */
+INSERT INTO roles (role_id, role_name, description) VALUES
+    (1, 'ADMIN',     'System administrator - full access'),
+    (2, 'OFFICER',   'Licensing officer - reviews applications and manages licenses'),
+    (3, 'APPLICANT', 'Citizen or business applying for permits');
+
+INSERT INTO districts (name, region) VALUES
+    ('Western Area Urban','Western Area'), ('Western Area Rural','Western Area'),
+    ('Kambia','North West'), ('Port Loko','North West'),
+    ('Bombali','Northern'), ('Falaba','Northern'), ('Karene','Northern'), ('Koinadugu','Northern'), ('Tonkolili','Northern'),
+    ('Bo','Southern'), ('Bonthe','Southern'), ('Moyamba','Southern'), ('Pujehun','Southern'),
+    ('Kailahun','Eastern'), ('Kenema','Eastern'), ('Kono','Eastern');
+
+INSERT INTO permit_categories (name) VALUES
+    ('Business'), ('Transport'), ('Construction'), ('Trade'), ('Health'), ('Events'), ('Fisheries');
+
+INSERT INTO permit_types (code, name, category_id, description, fee, validity_months, processing_days, is_active)
+SELECT v.code, v.name, pc.category_id, v.descr, v.fee, v.months, v.days, v.active
+FROM (VALUES
+    ('BTL','Business Trading License','Business','Authorises an individual or company to trade within a district.',500.00,12,7,TRUE),
+    ('DRV','Driver''s License','Transport','Permits the holder to drive registered motor vehicles.',350.00,60,14,TRUE),
+    ('BLD','Building Permit','Construction','Approval to begin construction or major renovation works.',1500.00,24,21,TRUE),
+    ('IMP','Import/Export Permit','Trade','Allows the import or export of regulated goods.',2000.00,12,10,TRUE),
+    ('HLT','Health Facility License','Health','Authorises the operation of a clinic, pharmacy or laboratory.',1200.00,12,14,TRUE),
+    ('EVT','Event Permit','Events','Permission to hold a public gathering or event.',300.00,1,3,TRUE),
+    ('FSH','Fishing License','Fisheries','Allows commercial or artisanal fishing in coastal waters.',400.00,12,5,FALSE)
+) AS v(code, name, category, descr, fee, months, days, active)
+JOIN permit_categories pc ON pc.name = v.category;
+
+INSERT INTO required_documents (permit_type_id, document_name)
+SELECT pt.permit_type_id, d.doc_name
+FROM (VALUES
+    ('BTL','National ID'),('BTL','Business Registration Certificate'),('BTL','Proof of Address'),('BTL','Passport Photo'),
+    ('DRV','National ID'),('DRV','Medical Certificate'),('DRV','Passport Photo'),('DRV','Driving School Certificate'),
+    ('BLD','National ID'),('BLD','Land Title / Lease'),('BLD','Architectural Drawings'),('BLD','Environmental Clearance'),
+    ('IMP','National ID'),('IMP','Business Registration Certificate'),('IMP','Tax Clearance'),('IMP','Bill of Lading'),
+    ('HLT','National ID'),('HLT','Professional Registration'),('HLT','Facility Inspection Report'),('HLT','Proof of Address'),
+    ('EVT','National ID'),('EVT','Venue Agreement'),('EVT','Event Plan'),
+    ('FSH','National ID'),('FSH','Vessel Registration'),('FSH','Passport Photo')
+) AS d(code, doc_name)
+JOIN permit_types pt ON pt.code = d.code;
+
+-- Starting staff accounts (passwords are stored as bcrypt hashes, never as plain text)
+INSERT INTO users (role_id, username, email, password_hash, full_name, phone, must_change_password) VALUES
+    (1, 'admin',   'admin@dplms.sl',   crypt('Admin@123',   gen_salt('bf')), 'Admin Officer',   '+232 76 000 001', TRUE),
+    (2, 'officer', 'officer@dplms.sl', crypt('Officer@123', gen_salt('bf')), 'Licensing Officer', '+232 76 000 002', TRUE);
+
+-- start with an empty audit log (the inserts above are set-up, not user activity)
+TRUNCATE TABLE audit_log RESTART IDENTITY;
+
+
+/* =====================================================================
+   10. APPLICATION ROLE  (the Python app should connect with this, not with "postgres")
+       CHANGE THE PASSWORD before real use.
+   ===================================================================== */
+DO $do$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dplms_app') THEN
+        CREATE ROLE dplms_app LOGIN PASSWORD 'ChangeMe_App_123';
+    END IF;
+END
+$do$;
+
+GRANT USAGE ON SCHEMA dplms TO dplms_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA dplms TO dplms_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA dplms TO dplms_app;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA dplms TO dplms_app;
+GRANT EXECUTE ON ALL PROCEDURES IN SCHEMA dplms TO dplms_app;
+ALTER ROLE dplms_app SET search_path TO dplms, public;
+
+
+/* =====================================================================
+   11. TRANSACTION EXAMPLES  (for your report - run them separately, they are comments)
+   ---------------------------------------------------------------------
+   -- Atomic pay-and-approve: either everything happens or nothing does
+   BEGIN;
+       SELECT fn_pay_invoice(6, 6, 'Afrimoney', 1500.00, '+232 77 000 000');
+       CALL   sp_decide_application(7, 2, 'Approved', 'Fee confirmed');
+   COMMIT;            -- use ROLLBACK; instead to undo both steps
+
+   -- Partial undo with a savepoint
+   BEGIN;
+       UPDATE permit_types SET fee = 600 WHERE code = 'BTL';
+       SAVEPOINT before_second_change;
+       UPDATE permit_types SET fee = 9999 WHERE code = 'DRV';
+       ROLLBACK TO SAVEPOINT before_second_change;     -- keeps the BTL change only
+   COMMIT;
+
+   -- Quick checks
+   SELECT * FROM fn_authenticate('admin', 'Admin@123');
+   SELECT * FROM vw_application_details ORDER BY submitted_at DESC;
+   SELECT * FROM fn_admin_dashboard_stats();
+   SELECT * FROM fn_report_by_permit_type(CURRENT_DATE - 180, CURRENT_DATE);
+   ===================================================================== */
+
+
+/* =====================================================================
+   12. SUMMARY - the last result shown: 16 tables, 11 views, 7 procedures, 16 triggers (+ functions/indexes)
+   ===================================================================== */
+SELECT 'Tables'     AS object_type, count(*) AS total FROM information_schema.tables
+       WHERE table_schema = 'dplms' AND table_type = 'BASE TABLE'
+UNION ALL
+SELECT 'Views',      count(*) FROM information_schema.views WHERE table_schema = 'dplms'
+UNION ALL
+SELECT 'Functions',  count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'dplms' AND p.prokind = 'f'
+UNION ALL
+SELECT 'Procedures', count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'dplms' AND p.prokind = 'p'
+UNION ALL
+SELECT 'Triggers',   count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'dplms' AND NOT t.tgisinternal
+UNION ALL
+SELECT 'Indexes',    count(*) FROM pg_indexes WHERE schemaname = 'dplms';
+s
